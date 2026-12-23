@@ -176,6 +176,22 @@ describe('POST /api/import', () => {
     });
   });
 
+  it('分类：以云文档为准覆盖；文件留空时保留库内值', async () => {
+    const app = createApp();
+    const pool = getPool();
+    await pool.query("INSERT INTO projects (project_code, project_name, category) VALUES ('P001', '项目甲', '支撑后端')");
+    // 文件分类与库不一致 → 以云文档为准更新
+    await request(app).post('/api/import').field('report_date', '2026-08-21')
+      .attach('file', buildBuffer(buildRow({ category: '收入相关' })), 'w.xlsx');
+    let [r] = await pool.query("SELECT category FROM projects WHERE project_code = 'P001'");
+    expect(r[0].category).toBe('收入相关');
+    // 文件留空 → 保留库内值
+    await request(app).post('/api/import').field('report_date', '2026-08-28')
+      .attach('file', buildBuffer(buildRow({ category: '' })), 'w.xlsx');
+    [r] = await pool.query("SELECT category FROM projects WHERE project_code = 'P001'");
+    expect(r[0].category).toBe('收入相关');
+  });
+
   it('工程责任人：新增写入；重复导入不改动存量项目的责任人', async () => {
     const app = createApp();
     const pool = getPool();

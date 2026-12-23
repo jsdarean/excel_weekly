@@ -35,10 +35,11 @@ export async function importData(pool, parsed, reportDate) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            -- 工程责任人(owner)不在更新列：只允许新增时写入，存量项目不被周报导入改动
+           -- 分类以云文档为准，但文件留空时不清空库内值（避免抹掉 PMS 推断/手工维护的分类）
            category_major = VALUES(category_major),
            project_name = VALUES(project_name),
            approval_date = VALUES(approval_date),
-           category = VALUES(category),
+           category = IF(VALUES(category) IS NOT NULL AND VALUES(category) <> '', VALUES(category), category),
            budget_wan = VALUES(budget_wan),
            stage_changed_at = IF(VALUES(stage) IS NOT NULL AND NOT (VALUES(stage) <=> stage), NOW(), stage_changed_at),
            stage = IF(VALUES(stage) IS NOT NULL AND NOT (VALUES(stage) <=> stage), VALUES(stage), stage),

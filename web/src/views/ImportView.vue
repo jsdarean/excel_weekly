@@ -32,7 +32,8 @@
     <div class="card form-card">
       <h3>PMS 宽表数据导入</h3>
       <p class="pms-hint">
-        只处理"工程管理经理-主"在工程责任人配置中的项目：阶段不一致的需逐个确认后更新，库里没有的新增项目自动导入。
+        只处理"工程管理经理-主"在工程责任人配置中的项目：阶段不一致的需逐个确认后更新，库里没有的新增项目自动导入；
+        「项目状态」为已取消的项目自动从库中删除，且不再入库。
       </p>
       <div class="form">
         <label>Excel / ZIP 文件
@@ -50,11 +51,22 @@
         <ul class="stats">
           <li><span class="num stat-num">{{ pmsPreview.toInsert.length }}</span> 新增项目</li>
           <li><span class="num stat-num">{{ stageChangeCount }}</span> 阶段变化待确认</li>
+          <li><span class="num stat-num">{{ pmsPreview.toDelete?.length || 0 }}</span> 删除项目（已取消）</li>
           <li><span class="num stat-num">{{ pmsPreview.unchanged }}</span> 无变化</li>
           <li><span class="num stat-num">{{ pmsPreview.skippedNoPerson }}</span> 跳过（非配置人员）</li>
           <li><span class="num stat-num">{{ pmsPreview.skippedStage }}</span> 跳过（非标准阶段）</li>
           <li><span class="num stat-num">{{ pmsPreview.skippedOldYear ?? 0 }}</span> 跳过（2026年前不新增）</li>
+          <li><span class="num stat-num">{{ pmsPreview.cancelledNotInDb ?? 0 }}</span> 已取消未入库</li>
         </ul>
+
+        <template v-if="pmsPreview.toDelete?.length">
+          <p class="detail-title">「项目状态=已取消」，将从数据库中删除（含周进展/关注进展/关联人）：</p>
+          <ul class="detail-list">
+            <li v-for="d in pmsPreview.toDelete" :key="d.projectCode" class="num">
+              {{ d.projectCode }} / {{ d.projectName }} / {{ d.manager }} / {{ d.stage }}
+            </li>
+          </ul>
+        </template>
 
         <template v-if="pmsPreview.toInsert.length">
           <p class="detail-title">将自动新增的项目：</p>
@@ -73,7 +85,7 @@
                 <span class="num">{{ u.projectCode }}</span>
                 <span>{{ u.projectName }}</span>
                 <span>{{ u.manager }}</span>
-                <span class="stage-arrow">{{ u.from }} → {{ u.to }}</span>
+                <span class="stage-arrow" :class="stageDirection(u.from, u.to)">{{ u.from }} → {{ u.to }}</span>
                 <span v-if="u.onlyFill" class="tag">仅补充日期/金额</span>
               </div>
               <div v-if="!u.onlyFill" class="stage-actions">
@@ -95,7 +107,7 @@
             <button @click="resetPms">重新选择文件</button>
           </div>
         </template>
-        <template v-else-if="pmsPreview.toInsert.length">
+        <template v-else-if="pmsPreview.toInsert.length || pmsPreview.toDelete?.length">
           <div class="apply-row">
             <button class="primary" :disabled="pmsApplyLoading" @click="applyPms">
               {{ pmsApplyLoading ? '导入中…' : '确认导入' }}
@@ -111,8 +123,17 @@
         <ul class="stats">
           <li><span class="num stat-num">{{ pmsResult.updated }}</span> 更新阶段</li>
           <li><span class="num stat-num">{{ pmsResult.inserted }}</span> 新增项目</li>
+          <li><span class="num stat-num">{{ pmsResult.deleted ?? 0 }}</span> 删除项目</li>
           <li><span class="num stat-num">{{ pmsResult.moneyUpdated ?? 0 }}</span> 更新金额</li>
         </ul>
+        <template v-if="pmsResult.deletedList?.length">
+          <p class="detail-title">已删除项目（项目状态=已取消）：</p>
+          <ul class="detail-list">
+            <li v-for="d in pmsResult.deletedList" :key="d.projectCode" class="num">
+              {{ d.projectCode }} / {{ d.projectName }} / {{ d.manager }} / {{ d.stage }}
+            </li>
+          </ul>
+        </template>
         <template v-if="pmsResult.updatedList.length">
           <p class="detail-title">已更新阶段明细：</p>
           <ul class="detail-list">
@@ -151,29 +172,39 @@
           {{ transferLoading ? '导入中…' : '导入' }}
         </button>
       </div>
-      <!-- 导入进度：上传显示真实百分比，解析/写库显示处理中 -->
-      <div v-if="transferProgress !== null" class="transfer-progress">
-        <div class="tp-bar" :class="{ busy: transferPhase === 'process' }">
-          <div class="tp-fill" :style="{ width: transferProgress + '%' }"></div>
+      <!-- 导入进度：分步骤指示，当前环节高亮 -->
+      <div v-if="transferPhase !== null" class="transfer-steps">
+        <div
+          v-for="(step, i) in transferSteps"
+          :key="step.key"
+          class="tstep"
+          :class="{
+            done: i < transferStepIndex || (transferPhase === 'done' && i === transferStepIndex),
+            active: i === transferStepIndex && transferPhase !== 'done',
+          }"
+        >
+          <span class="tstep-dot">{{ i < transferStepIndex || (transferPhase === 'done' && i === transferStepIndex) ? '✓' : i + 1 }}</span>
+          <span class="tstep-label">
+            {{ step.label }}<template v-if="i === transferStepIndex && transferPhase !== 'upload' && transferPhase !== 'done'">（已用 {{ transferElapsed }} 秒）</template>
+          </span>
+          <span v-if="i < transferSteps.length - 1" class="tstep-line"></span>
         </div>
-        <p class="tp-text">
-          <template v-if="transferPhase === 'upload'">正在上传文件… {{ Math.min(99, Math.round(transferProgress / 0.9)) }}%</template>
-          <template v-else-if="transferPhase === 'process'">服务器解析中（大文件约需 1 分钟），写入数据库…</template>
-          <template v-else>导入完成</template>
-        </p>
       </div>
       <p v-if="transferError" class="error">{{ transferError }}</p>
       <div v-if="transferResult" class="result">
         <p class="result-date">转资工单导入完成</p>
         <ul class="stats">
           <li><span class="num stat-num">{{ transferResult.updated }}</span> 更新项目</li>
+          <li><span class="num stat-num">{{ transferResult.kept ?? 0 }}</span> 保留原值（导入值更小）</li>
           <li><span class="num stat-num">{{ transferResult.countedRows }}</span> 有效工单行</li>
           <li><span class="num stat-num">{{ transferResult.unmatched }}</span> 库中无此项目</li>
         </ul>
-        <template v-if="transferResult.unmatchedList?.length">
-          <p class="detail-title">库中未匹配的项目编码（前 20 个）：</p>
+        <template v-if="transferResult.anomalies?.length">
+          <p class="detail-title">异常项目（累计资本开支金额 &lt; 累计转资金额，请核对）：</p>
           <ul class="detail-list">
-            <li v-for="c in transferResult.unmatchedList" :key="c" class="num">{{ c }}</li>
+            <li v-for="a in transferResult.anomalies" :key="a.projectCode" class="num">
+              {{ a.projectCode }} / {{ a.projectName }}：开支 {{ a.capexAmount }} 万 &lt; 转资 {{ a.transferredAmount }} 万
+            </li>
           </ul>
         </template>
       </div>
@@ -185,6 +216,7 @@
 import { ref, computed } from 'vue';
 import * as xlsx from 'xlsx';
 import { importWithConfirm } from '../importFlow.js';
+import { stageDirection } from '../stageDirection.js';
 import { api } from '../api.js';
 
 // ---- 云文档周报导入 ----
@@ -246,7 +278,13 @@ function onPmsFile(e) {
   pmsFile.value = e.target.files[0] || null;
 }
 
-const stageChanges = computed(() => pmsPreview.value?.stageChanges || []);
+// 阶段变化列表排序：正向（绿）在前，无变化（灰）居中，逆向（红）排最后
+const DIRECTION_ORDER = { forward: 0, same: 1, backward: 2 };
+const stageChanges = computed(() =>
+  [...(pmsPreview.value?.stageChanges || [])].sort(
+    (a, b) => DIRECTION_ORDER[stageDirection(a.from, a.to)] - DIRECTION_ORDER[stageDirection(b.from, b.to)]
+  )
+);
 const stageChangeCount = computed(() => stageChanges.value.filter((u) => !u.onlyFill).length);
 
 function confirmChange(code, yes) {
@@ -282,14 +320,30 @@ const transferFile = ref(null);
 const transferLoading = ref(false);
 const transferResult = ref(null);
 const transferError = ref('');
-const transferProgress = ref(null); // 0-100；null 表示未开始
-const transferPhase = ref('upload'); // upload / process / done
+// 分步骤进度：上传文件 → 解析汇总 → 写入数据库 → 完成
+const transferSteps = [
+  { key: 'upload', label: '上传文件' },
+  { key: 'parse', label: '解析汇总' },
+  { key: 'write', label: '写入数据库' },
+  { key: 'done', label: '完成' },
+];
+const transferPhase = ref(null); // null=未开始；upload/parse/write/done
+const transferElapsed = ref(0); // 当前环节已用秒数
+let transferTimer = null;
+const transferStepIndex = computed(() =>
+  transferSteps.findIndex((st) => st.key === transferPhase.value)
+);
+function startStepTimer() {
+  transferElapsed.value = 0;
+  clearInterval(transferTimer);
+  transferTimer = setInterval(() => { transferElapsed.value++; }, 1000);
+}
 
 function onTransferFile(e) {
   transferFile.value = e.target.files[0] || null;
   transferResult.value = null;
   transferError.value = '';
-  transferProgress.value = null;
+  transferPhase.value = null;
 }
 
 // XHR 上传：upload.onprogress 提供真实上传百分比；响应返回后进入解析/写库阶段
@@ -298,18 +352,21 @@ function uploadWithProgress(file) {
     const xhr = new XMLHttpRequest();
     const fd = new FormData();
     fd.append('file', file);
+    // 上传完成 → 进入解析汇总环节（onload / progress 满载 / 兜底定时三路触发，取先到者）
+    const enterParse = () => {
+      if (transferPhase.value !== 'upload') return;
+      transferPhase.value = 'parse';
+      startStepTimer();
+      // 流式解析大文件通常数秒，之后进入写库环节（按经验 8 秒切换提示）
+      setTimeout(() => {
+        if (transferPhase.value === 'parse') transferPhase.value = 'write';
+      }, 8000);
+    };
+    xhr.upload.onload = enterParse;
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        // 上传阶段最多到 90%；字节传完立即切处理中阶段，避免显示"100% 像已完成"
-        const pct = Math.round((e.loaded / e.total) * 90);
-        transferProgress.value = pct;
-        if (pct >= 90) transferPhase.value = 'process';
-      }
+      if (e.lengthComputable && e.loaded >= e.total) enterParse();
     };
-    xhr.upload.onload = () => {
-      transferPhase.value = 'process';
-      transferProgress.value = 90;
-    };
+    setTimeout(enterParse, 800); // 兜底：本地/内网上传极快，部分浏览器 upload 事件可能不触发
     xhr.onload = () => {
       try {
         const body = JSON.parse(xhr.responseText || '{}');
@@ -329,15 +386,15 @@ async function submitTransfer() {
   transferLoading.value = true;
   transferError.value = '';
   transferResult.value = null;
-  transferProgress.value = 0;
   transferPhase.value = 'upload';
   try {
     transferResult.value = await uploadWithProgress(transferFile.value);
+    clearInterval(transferTimer);
     transferPhase.value = 'done';
-    transferProgress.value = 100;
   } catch (e) {
+    clearInterval(transferTimer);
     transferError.value = e.message;
-    transferProgress.value = null;
+    transferPhase.value = null;
   } finally {
     transferLoading.value = false;
   }
@@ -355,6 +412,7 @@ async function applyPms() {
       toInsert: pmsPreview.value.toInsert,
       confirmedUpdates,
       moneyRows: pmsPreview.value.moneyRows || [],
+      toDelete: pmsPreview.value.toDelete || [],
     });
     pmsPreview.value = null;
   } catch (e) {
@@ -383,31 +441,47 @@ function resetPms() {
   font-size: 14px;
   color: var(--ink-secondary);
 }
-/* 转资导入进度条 */
-.transfer-progress { margin-top: 12px; max-width: 480px; }
-.tp-bar {
-  height: 10px;
+/* 转资导入：分步骤进度指示 */
+.transfer-steps {
+  display: flex;
+  align-items: center;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.tstep { display: flex; align-items: center; gap: 6px; }
+.tstep-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
   background: var(--canvas-soft, #eef0f2);
-  border-radius: 5px;
-  overflow: hidden;
+  color: var(--ink-mute);
+  border: 1px solid var(--hairline);
+  flex-shrink: 0;
 }
-.tp-fill {
-  height: 100%;
-  background: linear-gradient(90deg, #0086d4, #33a3dc);
-  border-radius: 5px;
-  transition: width 0.2s ease;
+.tstep-label { font-size: 13px; color: var(--ink-mute); white-space: nowrap; }
+.tstep-line {
+  width: 36px;
+  height: 2px;
+  background: var(--hairline);
+  margin: 0 10px;
 }
-.tp-text { margin: 6px 0 0; font-size: 13px; color: var(--ink-mute); }
-/* 解析/写库阶段：条纹滚动动画，表示仍在处理 */
-.tp-bar.busy .tp-fill {
-  background: repeating-linear-gradient(
-    45deg, #0086d4 0 12px, #33a3dc 12px 24px
-  );
-  animation: tp-slide 1s linear infinite;
+.tstep.done .tstep-dot { background: #16a34a; border-color: #16a34a; color: #fff; }
+.tstep.done .tstep-label { color: #16a34a; }
+.tstep.done .tstep-line { background: #16a34a; }
+.tstep.active .tstep-dot {
+  background: #0086d4;
+  border-color: #0086d4;
+  color: #fff;
+  animation: tstep-pulse 1.2s ease-in-out infinite;
 }
-@keyframes tp-slide {
-  from { background-position: 0 0; }
-  to { background-position: 34px 0; }
+.tstep.active .tstep-label { color: #0086d4; font-weight: 600; }
+@keyframes tstep-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 134, 212, 0.35); }
+  50% { box-shadow: 0 0 0 6px rgba(0, 134, 212, 0); }
 }
 .pms-hint { font-size: 13px; color: var(--ink-mute); margin: 0 0 12px; }
 .result { margin-top: 16px; }
@@ -438,6 +512,9 @@ function resetPms() {
 .stage-item.only-fill { background: #f0f9ff; border-color: #bae6fd; }
 .stage-info { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .stage-arrow { color: var(--ink-secondary); }
+/* 阶段变化方向着色：正向（含跳级）绿，逆向红 */
+.stage-arrow.forward { color: #16a34a; font-weight: 600; }
+.stage-arrow.backward { color: #dc2626; font-weight: 600; }
 .tag { font-size: 12px; color: #0369a1; background: #e0f2fe; padding: 2px 6px; border-radius: var(--r-sm); }
 .stage-actions { display: flex; gap: 8px; }
 .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: var(--r-sm); cursor: pointer; }

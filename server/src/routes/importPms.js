@@ -3,6 +3,7 @@ import multer from 'multer';
 import xlsx from 'xlsx';
 import AdmZip from 'adm-zip';
 import { getPool } from '../db.js';
+import { inferCategory } from '../categoryInfer.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -22,7 +23,26 @@ const STAGE_MAP = {
 };
 
 const REQUIRED_COLS = ['项目编码', '项目名称', '项目阶段', '工程管理经理-主'];
-const OPTIONAL_COLS = ['第一次立项批复完成时间', '第一次立项批复金额', '总体进度计划-割接上线计划完成时间', '累计资本开支金额', '项目年份', '二级专业名称'];
+const OPTIONAL_COLS = ['第一次立项批复完成时间', '第一次立项批复金额', '总体进度计划-割接上线计划完成时间', '累计资本开支金额', '项目年份', '二级专业名称', '项目状态'];
+
+// 宽表「项目状态」为已取消的项目：库里已有的删除，不存在的不入库
+function isCancelledRow(row, idx) {
+  if (idx['项目状态'] < 0) return false;
+  const v = row[idx['项目状态']];
+  if (v == null) return false;
+  return String(v).includes('取消');
+}
+
+// 删除项目时连带清理的项目子表（无外键约束，手工级联）
+const CHILD_TABLES = ['weekly_progress', 'watch_progress', 'watched_projects', 'project_contacts'];
+
+async function deleteProject(pool, projectCode) {
+  for (const table of CHILD_TABLES) {
+    await pool.query(`DELETE FROM ${table} WHERE project_code = ?`, [projectCode]);
+  }
+  const [r] = await pool.query('DELETE FROM projects WHERE project_code = ?', [projectCode]);
+  return r.affectedRows > 0;
+}
 
 function extractXlsxFromZip(buf) {
   const zip = new AdmZip(buf);
@@ -97,6 +117,7 @@ function parsePmsRows(rows, personNames) {
     if (!code) continue;
     const manager = row[idx['工程管理经理-主']] == null ? '' : String(row[idx['工程管理经理-主']]).trim();
     if (!personNames.has(manager)) continue;
+    if (isCancelledRow(row, idx)) continue; // 已取消：不新增/不更新
     const rawStage = row[idx['项目阶段']] == null ? '' : String(row[idx['项目阶段']]).trim();
     const stage = STAGE_MAP[rawStage];
     if (!stage) continue;
@@ -123,13 +144,16 @@ async function buildPreview(pool, rows) {
 
   const toInsert = [];
   const stageChanges = [];
+  const toDelete = [];
   let unchanged = 0;
   let skippedOldYear = 0; // 新增过滤：项目年份早于 2026
   let skippedNoPerson = 0;
   let skippedStage = 0;
+  let cancelledNotInDb = 0;
 
   // 统计跳过的行（需重新遍历原始行才能准确计数）
   const idx = parseHeader(rows);
+  const seenDelete = new Set();
   for (const row of rows.slice(1)) {
     const code = row[idx['项目编码']] == null ? '' : String(row[idx['项目编码']]).trim();
     if (!code) continue;
@@ -138,15 +162,39 @@ async function buildPreview(pool, rows) {
       skippedNoPerson++;
       continue;
     }
+    // 已取消的项目：库里有的登记为待删除，没有的无需入库
+    if (isCancelledRow(row, idx)) {
+      if (seenDelete.has(code)) continue;
+      seenDelete.add(code);
+      const [hit] = await pool.query(
+        'SELECT project_name, stage, owner FROM projects WHERE project_code = ?',
+        [code]
+      );
+      if (hit.length) {
+        toDelete.push({
+          projectCode: code,
+          projectName: hit[0].project_name,
+          manager: hit[0].owner || manager,
+          stage: hit[0].stage,
+        });
+      } else {
+        cancelledNotInDb++;
+      }
+      continue;
+    }
     const rawStage = row[idx['项目阶段']] == null ? '' : String(row[idx['项目阶段']]).trim();
     if (!STAGE_MAP[rawStage]) {
       skippedStage++;
     }
   }
 
+  // 同一编码既有普通行又有已取消行时，以删除为准
+  const deletedSet = new Set(toDelete.map((d) => d.projectCode));
+
   for (const p of parsed) {
+    if (deletedSet.has(p.projectCode)) continue;
     const [existing] = await pool.query(
-      'SELECT stage, approval_date, budget_wan, plan_cutover_date FROM projects WHERE project_code = ?',
+      'SELECT stage, approval_date, budget_wan, plan_cutover_date, capex_amount FROM projects WHERE project_code = ?',
       [p.projectCode]
     );
     if (!existing.length) {
@@ -175,47 +223,73 @@ async function buildPreview(pool, rows) {
   }
 
   // 累计资本开支金额刷新清单：取自宽表全部数据行（不按负责人/阶段过滤，
-  // apply 按 project_code 匹配库内项目，未知编码的更新影响 0 行、无副作用）
+  // apply 按 project_code 匹配库内项目，未知编码的更新影响 0 行、无副作用）；
+  // 空值视为 0（参与取大比较，0 不会覆盖已有值）
   const moneyRows = [];
   const seen = new Set();
   const idx2 = parseHeader(rows);
   for (const row of rows.slice(1)) {
     const code = row[idx2['项目编码']] == null ? '' : String(row[idx2['项目编码']]).trim();
     if (!code || seen.has(code)) continue;
+    if (isCancelledRow(row, idx2)) continue; // 已取消项目将被删除，不再刷新金额
+    if (deletedSet.has(code)) continue;
     seen.add(code);
-    moneyRows.push({
-      projectCode: code,
-      capexAmount: idx2['累计资本开支金额'] >= 0 ? parsePmsMoney(row[idx2['累计资本开支金额']]) : null,
-    });
+    const raw = idx2['累计资本开支金额'] >= 0 ? parsePmsMoney(row[idx2['累计资本开支金额']]) : null;
+    moneyRows.push({ projectCode: code, capexAmount: raw ?? 0 });
   }
-  return { toInsert, stageChanges, unchanged, skippedNoPerson, skippedStage, skippedOldYear, moneyRows };
+  return {
+    toInsert,
+    stageChanges,
+    toDelete,
+    unchanged,
+    skippedNoPerson,
+    skippedStage,
+    skippedOldYear,
+    cancelledNotInDb,
+    moneyRows,
+  };
 }
 
-async function applyChanges(pool, toInsert, confirmedUpdates, moneyRows = []) {
+async function applyChanges(pool, toInsert, confirmedUpdates, moneyRows = [], toDelete = []) {
   const updatedList = [];
   const insertedList = [];
+  const deletedList = [];
   let moneyUpdated = 0;
-  // 累计资本开支金额：以宽表为准全量覆盖（与阶段/批复字段的"只补空"不同；转资金额由转资工单导入维护）
+
+  // 已取消的项目：先删（连带清理子表），后续步骤不会命中这些编码
+  for (const d of toDelete) {
+    const ok = await deleteProject(pool, d.projectCode);
+    if (ok) {
+      deletedList.push({
+        projectCode: d.projectCode,
+        projectName: d.projectName,
+        manager: d.manager,
+        stage: d.stage,
+      });
+    }
+  }
+  // 累计资本开支金额：取大原则——导入值大于库内值才覆盖，否则保留库内值；空值已按 0 处理
+  //（与阶段/批复字段的"只补空"不同；转资金额由转资工单导入维护）
   for (const m of moneyRows) {
-    const sets = [];
-    const params = [];
-    if (m.capexAmount != null) { sets.push('capex_amount = ?'); params.push(m.capexAmount); }
-    if (!sets.length) continue;
-    const [r] = await pool.query(`UPDATE projects SET ${sets.join(', ')} WHERE project_code = ?`, [...params, m.projectCode]);
+    const [r] = await pool.query(
+      `UPDATE projects SET capex_amount = ?
+       WHERE project_code = ? AND (capex_amount IS NULL OR capex_amount < ?)`,
+      [m.capexAmount, m.projectCode, m.capexAmount]
+    );
     if (r.affectedRows > 0) moneyUpdated++;
   }
 
   for (const p of toInsert) {
     await pool.query(
-      'INSERT INTO projects (project_code, project_name, stage, owner, approval_date, budget_wan, plan_cutover_date, capex_amount, category_major) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [p.projectCode, p.projectName, p.stage, p.manager, p.approvalDate, p.budgetWan, p.planCutoverDate, p.capexAmount, p.categoryMajor || null]
+      'INSERT INTO projects (project_code, project_name, stage, owner, approval_date, budget_wan, plan_cutover_date, capex_amount, category_major, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [p.projectCode, p.projectName, p.stage, p.manager, p.approvalDate, p.budgetWan, p.planCutoverDate, p.capexAmount, p.categoryMajor || null, inferCategory(p.projectName)]
     );
     insertedList.push({ projectCode: p.projectCode, projectName: p.projectName, manager: p.manager });
   }
 
   for (const p of confirmedUpdates) {
     const [existing] = await pool.query(
-      'SELECT stage, approval_date, budget_wan, plan_cutover_date FROM projects WHERE project_code = ?',
+      'SELECT stage, approval_date, budget_wan, plan_cutover_date, capex_amount FROM projects WHERE project_code = ?',
       [p.projectCode]
     );
     if (!existing.length) continue;
@@ -253,7 +327,7 @@ async function applyChanges(pool, toInsert, confirmedUpdates, moneyRows = []) {
     }
   }
 
-  return { updatedList, insertedList, moneyUpdated };
+  return { updatedList, insertedList, deletedList, moneyUpdated };
 }
 
 router.post('/preview', upload.single('file'), async (req, res) => {
@@ -280,10 +354,24 @@ router.post('/preview', upload.single('file'), async (req, res) => {
 
 router.post('/apply', async (req, res) => {
   try {
-    const { toInsert = [], confirmedUpdates = [], moneyRows = [] } = req.body || {};
+    const { toInsert = [], confirmedUpdates = [], moneyRows = [], toDelete = [] } = req.body || {};
     const pool = getPool();
-    const { updatedList, insertedList, moneyUpdated } = await applyChanges(pool, toInsert, confirmedUpdates, moneyRows);
-    res.json({ updated: updatedList.length, inserted: insertedList.length, moneyUpdated, updatedList, insertedList });
+    const { updatedList, insertedList, deletedList, moneyUpdated } = await applyChanges(
+      pool,
+      toInsert,
+      confirmedUpdates,
+      moneyRows,
+      toDelete
+    );
+    res.json({
+      updated: updatedList.length,
+      inserted: insertedList.length,
+      deleted: deletedList.length,
+      moneyUpdated,
+      updatedList,
+      insertedList,
+      deletedList,
+    });
   } catch (e) {
     res.status(500).json({ error: `导入失败：${e.message}` });
   }
@@ -309,15 +397,18 @@ router.post('/', upload.single('file'), async (req, res) => {
     const stats = {
       updated: 0,
       inserted: 0,
+      deleted: 0,
       unchanged: 0,
       skippedNoPerson: 0,
       skippedStage: 0,
       updatedList: [],
       insertedList: [],
+      deletedList: [],
     };
 
-    // 跳过统计
+    // 跳过统计 + 已取消项目的删除清单
     const idx = parseHeader(rows);
+    const deletedCodes = new Set();
     for (const row of rows.slice(1)) {
       const code = row[idx['项目编码']] == null ? '' : String(row[idx['项目编码']]).trim();
       if (!code) continue;
@@ -326,13 +417,32 @@ router.post('/', upload.single('file'), async (req, res) => {
         stats.skippedNoPerson++;
         continue;
       }
+      if (isCancelledRow(row, idx)) {
+        if (deletedCodes.has(code)) continue;
+        deletedCodes.add(code);
+        const [hit] = await pool.query(
+          'SELECT project_name, stage, owner FROM projects WHERE project_code = ?',
+          [code]
+        );
+        if (!hit.length) continue;
+        if (await deleteProject(pool, code)) {
+          stats.deleted++;
+          stats.deletedList.push({
+            projectCode: code,
+            projectName: hit[0].project_name,
+            manager: hit[0].owner || manager,
+            stage: hit[0].stage,
+          });
+        }
+        continue;
+      }
       const rawStage = row[idx['项目阶段']] == null ? '' : String(row[idx['项目阶段']]).trim();
       if (!STAGE_MAP[rawStage]) stats.skippedStage++;
     }
 
     for (const p of parsed) {
       const [existing] = await pool.query(
-        'SELECT stage, approval_date, budget_wan, plan_cutover_date FROM projects WHERE project_code = ?',
+        'SELECT stage, approval_date, budget_wan, plan_cutover_date, capex_amount FROM projects WHERE project_code = ?',
         [p.projectCode]
       );
       if (existing.length) {
@@ -357,8 +467,8 @@ router.post('/', upload.single('file'), async (req, res) => {
           updates.push('plan_cutover_date = ?');
           params.push(p.planCutoverDate);
         }
-        // 累计资本开支金额：每次导入都覆盖更新（宽表为准）
-        if (p.capexAmount != null) {
+        // 累计资本开支金额：取大原则——导入值大于库内值才覆盖，否则保留库内值
+        if (p.capexAmount != null && (existing[0].capex_amount == null || Number(p.capexAmount) > Number(existing[0].capex_amount))) {
           updates.push('capex_amount = ?');
           params.push(p.capexAmount);
         }
@@ -373,8 +483,8 @@ router.post('/', upload.single('file'), async (req, res) => {
         }
       } else {
         await pool.query(
-          'INSERT INTO projects (project_code, project_name, stage, owner, approval_date, budget_wan, plan_cutover_date, capex_amount, category_major) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [p.projectCode, p.projectName, p.stage, p.manager, p.approvalDate, p.budgetWan, p.planCutoverDate, p.capexAmount, p.categoryMajor || null]
+          'INSERT INTO projects (project_code, project_name, stage, owner, approval_date, budget_wan, plan_cutover_date, capex_amount, category_major, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [p.projectCode, p.projectName, p.stage, p.manager, p.approvalDate, p.budgetWan, p.planCutoverDate, p.capexAmount, p.categoryMajor || null, inferCategory(p.projectName)]
         );
         stats.inserted++;
         stats.insertedList.push({ projectCode: p.projectCode, projectName: p.projectName, manager: p.manager });

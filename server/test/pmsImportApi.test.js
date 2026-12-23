@@ -30,6 +30,15 @@ function buildPmsZipBuffer(rows) {
   return zip.toBuffer();
 }
 
+// 带「项目状态」列的宽表
+function buildPmsBufferWithStatus(rows) {
+  const header = ['项目编码', '项目名称', '项目阶段', '工程管理经理-主', '项目年份', '项目状态'];
+  const ws = xlsx.utils.aoa_to_sheet([header, ...rows]);
+  const wb = xlsx.utils.book_new();
+  xlsx.utils.book_append_sheet(wb, ws, 'PMS');
+  return xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+
 describe('POST /api/import-pms', () => {
   beforeEach(async () => {
     await resetDb();
@@ -113,6 +122,14 @@ describe('POST /api/import-pms', () => {
     expect(r2.status).toBe(200);
     const [b] = await pool.query("SELECT capex_amount FROM projects WHERE project_code='P001'");
     expect(Number(b[0].capex_amount)).toBe(200.75);
+
+    // 取大原则：导入值更小 → 保留库内值
+    const buf3 = buildPmsBufferWithCutover([
+      ['P001', '项目甲', '工程实施阶段', '张三', '2025/9/9', 320, null, 500000, null],
+    ]);
+    await request(app).post('/api/import-pms').attach('file', buf3, 'pms.xlsx');
+    const [c] = await pool.query("SELECT capex_amount FROM projects WHERE project_code='P001'");
+    expect(Number(c[0].capex_amount)).toBe(200.75);
   });
 
   it('apply 的 moneyRows：阶段未变化的项目也刷新累计资本开支金额', async () => {
@@ -153,6 +170,37 @@ describe('POST /api/import-pms', () => {
     expect(res.status).toBe(200);
     const [r] = await pool.query("SELECT category_major FROM projects WHERE project_code='PN001'");
     expect(r[0].category_major).toBe('核心网');
+  });
+
+  it('新增项目：高置信名称自动填充分类，歧义名称留白', async () => {
+    const app = createApp();
+    const pool = getPool();
+    await pool.query("INSERT INTO persons (name) VALUES ('张三')");
+    const mk = (rows) => xlsx.write(
+      (() => {
+        const ws = xlsx.utils.aoa_to_sheet([
+          ['项目编码', '项目名称', '项目阶段', '工程管理经理-主', '项目年份'],
+          ...rows,
+        ]);
+        const wb = xlsx.utils.book_new();
+        xlsx.utils.book_append_sheet(wb, ws, 'PMS');
+        return wb;
+      })(),
+      { type: 'buffer', bookType: 'xlsx' }
+    );
+    const buf = mk([
+      ['PC001', '2026年5G专网UPF扩容工程', '工程实施阶段', '张三', '2026'],
+      ['PC002', '2026年网管系统软件开发项目', '工程实施阶段', '张三', '2026'],
+      ['PC003', '2026年省中心智算X节点工程', '工程实施阶段', '张三', '2026'],
+    ]);
+    const res = await request(app).post('/api/import-pms').attach('file', buf, 'pms.xlsx');
+    expect(res.status).toBe(200);
+    const [rows] = await pool.query(
+      "SELECT project_code, category FROM projects WHERE project_code IN ('PC001','PC002','PC003') ORDER BY project_code"
+    );
+    expect(rows[0].category).toBe('基础能力');
+    expect(rows[1].category).toBe('支撑后端');
+    expect(rows[2].category).toBeNull(); // 智算 → 留白
   });
 
   it('新增年份门槛：项目年份早于 2026 不新增；存量项目不受年份限制', async () => {
@@ -346,6 +394,93 @@ describe('POST /api/import-pms', () => {
     expect(res.body.stageChanges[0].onlyFill).toBe(true);
     expect(res.body.stageChanges[0].hasFill).toBe(true);
     expect(res.body.unchanged).toBe(0);
+  });
+
+  it('项目状态=已取消：库里已有的列入待删除，不存在的不入库', async () => {
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO weekly_progress (project_code, report_date, progress) VALUES ('P001', '2026-08-14', '老进展')`
+    );
+    const buf = buildPmsBufferWithStatus([
+      ['P001', '已有项目甲', '工程实施阶段', '张三', '2026', '已取消'],
+      ['P002', '已有项目乙', '勘察设计阶段', '李四', '2026', '正常/未变更'],
+      ['P999', '新项目丙', '工程实施阶段', '张三', '2026', '已取消'],
+    ]);
+    const res = await request(createApp())
+      .post('/api/import-pms/preview')
+      .attach('file', buf, 'pms.xlsx');
+    expect(res.status).toBe(200);
+    expect(res.body.toDelete).toEqual([
+      { projectCode: 'P001', projectName: '已有项目甲', manager: '张三', stage: '项目实施阶段' },
+    ]);
+    expect(res.body.cancelledNotInDb).toBe(1);
+    // 已取消的行不参与新增/阶段变化
+    expect(res.body.toInsert).toHaveLength(0);
+    expect(res.body.stageChanges).toHaveLength(0);
+    expect(res.body.unchanged).toBe(1);
+    // 预览阶段不落库
+    const [p1] = await pool.query("SELECT 1 AS x FROM projects WHERE project_code = 'P001'");
+    expect(p1).toHaveLength(1);
+  });
+
+  it('apply 按 toDelete 删除项目并清理周进展/关注进展', async () => {
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO weekly_progress (project_code, report_date, progress) VALUES ('P001', '2026-08-14', '老进展')`
+    );
+    await pool.query("INSERT INTO watched_projects (project_code) VALUES ('P001')");
+    await pool.query(
+      `INSERT INTO watch_progress (project_code, report_date, detail) VALUES ('P001', '2026-08-14', '关注进展')`
+    );
+    await pool.query(
+      `INSERT INTO project_contacts (project_code, name) VALUES ('P001', '联系人甲')`
+    );
+    const res = await request(createApp()).post('/api/import-pms/apply').send({
+      toInsert: [],
+      confirmedUpdates: [],
+      toDelete: [{ projectCode: 'P001', projectName: '已有项目甲', manager: '张三', stage: '项目实施阶段' }],
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.deleted).toBe(1);
+    expect(res.body.deletedList).toEqual([
+      { projectCode: 'P001', projectName: '已有项目甲', manager: '张三', stage: '项目实施阶段' },
+    ]);
+    const [p] = await pool.query("SELECT 1 AS x FROM projects WHERE project_code = 'P001'");
+    expect(p).toHaveLength(0);
+    const [wp] = await pool.query("SELECT 1 AS x FROM weekly_progress WHERE project_code = 'P001'");
+    expect(wp).toHaveLength(0);
+    const [w] = await pool.query("SELECT 1 AS x FROM watched_projects WHERE project_code = 'P001'");
+    expect(w).toHaveLength(0);
+    const [wpr] = await pool.query("SELECT 1 AS x FROM watch_progress WHERE project_code = 'P001'");
+    expect(wpr).toHaveLength(0);
+    const [c] = await pool.query("SELECT 1 AS x FROM project_contacts WHERE project_code = 'P001'");
+    expect(c).toHaveLength(0);
+    // 另一项目不受影响
+    const [p2] = await pool.query("SELECT 1 AS x FROM projects WHERE project_code = 'P002'");
+    expect(p2).toHaveLength(1);
+  });
+
+  it('一键导入接口：已取消项目从库中删除，且不再入库', async () => {
+    const buf = buildPmsBufferWithStatus([
+      ['P001', '已有项目甲', '工程实施阶段', '张三', '2026', '已取消'],
+      ['P002', '已有项目乙', '审计归档阶段', '李四', '2026', '变更中'],
+      ['P999', '新项目丙', '工程实施阶段', '张三', '2026', '已取消'],
+    ]);
+    const res = await request(createApp()).post('/api/import-pms').attach('file', buf, 'pms.xlsx');
+    expect(res.status).toBe(200);
+    expect(res.body.deleted).toBe(1);
+    expect(res.body.deletedList).toEqual([
+      { projectCode: 'P001', projectName: '已有项目甲', manager: '张三', stage: '项目实施阶段' },
+    ]);
+    expect(res.body.inserted).toBe(0);
+    expect(res.body.updated).toBe(1);
+    const pool = getPool();
+    const [p1] = await pool.query("SELECT 1 AS x FROM projects WHERE project_code = 'P001'");
+    expect(p1).toHaveLength(0);
+    const [p9] = await pool.query("SELECT 1 AS x FROM projects WHERE project_code = 'P999'");
+    expect(p9).toHaveLength(0);
+    const [p2] = await pool.query("SELECT stage FROM projects WHERE project_code = 'P002'");
+    expect(p2[0].stage).toBe('终验归档阶段');
   });
 
   it('缺文件 400；缺关键列 400', async () => {
